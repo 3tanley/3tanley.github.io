@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Offline Chess</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#262522;color:#eee;font-family:system-ui,sans-serif;overflow:hidden;overscroll-behavior:none;user-select:none;-webkit-user-select:none}
+#app{--s:min(100vw,calc(100vh - 190px));--s:min(100vw,calc(100dvh - 190px));display:flex;flex-direction:column;align-items:center;gap:8px;padding-top:6px}
+#lv,#ctl{display:flex;gap:6px}
+button{background:#3d3b37;color:#eee;border:0;border-radius:8px;padding:10px 14px;font-size:15px}
+button.on{background:#81b64c;color:#111;font-weight:700}
+button:disabled{opacity:.35}
+#st{height:22px;font-size:16px}
+#board{display:grid;grid-template:repeat(8,1fr)/repeat(8,1fr);width:var(--s);height:var(--s);touch-action:none;position:relative}
+.sq{position:relative;display:flex}
+.l{background:#eeeed2}.d{background:#769656}
+.last::before,.sel::before,.chk::before{content:"";position:absolute;inset:0}
+.last::before{background:rgba(255,235,59,.4)}
+.sel::before{background:rgba(255,235,59,.6)}
+.chk::before{background:radial-gradient(circle,#f00 0,#e70000 25%,rgba(169,0,0,0) 89%)}
+.chk.new::before{animation:ck .5s ease-out}
+@keyframes ck{from{opacity:0;transform:scale(.3)}}
+.gh{position:absolute;inset:0;z-index:4;pointer-events:none}
+.dot::after{content:"";position:absolute;left:35%;top:35%;width:30%;height:30%;border-radius:50%;background:rgba(0,0,0,.22);z-index:2;pointer-events:none}
+.dot.cap::after{left:0;top:0;width:100%;height:100%;background:radial-gradient(transparent 62%,rgba(0,0,0,.22) 64%)}
+svg.pc{width:100%;height:100%;position:relative;z-index:1;pointer-events:none}
+#ov{position:fixed;inset:0;background:#0009;display:none;align-items:center;justify-content:center;z-index:20}
+#card{background:#312e2b;border-radius:14px;padding:22px;display:flex;flex-direction:column;gap:10px;min-width:240px;text-align:center}
+#card h2{margin:0 0 6px;font-size:20px}
+#promo{display:flex;gap:8px;justify-content:center}
+#promo button{width:60px;height:60px;padding:4px;background:#769656}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="lv"></div>
+  <div id="st"></div>
+  <div id="board"></div>
+  <div id="ctl">
+    <button id="tb">Takeback</button>
+    <button id="ng">New game</button>
+    <button id="rs">Resign</button>
+  </div>
+</div>
+<div id="ov"><div id="card"></div></div>
+
+<script>
+//ENGINE-START  (rules + bot; 0x88 board, white=+1..6 P N B R Q K, black negative)
+const D_N=[-33,-31,-18,-14,14,18,31,33],D_B=[-17,-15,15,17],D_R=[-16,-1,1,16],D_K=[-17,-16,-15,-1,1,15,16,17];
+const CR=new Uint8Array(128).fill(15);CR[4]&=12;CR[0]&=13;CR[7]&=14;CR[116]&=3;CR[112]&=7;CR[119]&=11;
+const MATE=30000,VAL=[0,100,320,330,500,900,0];
+let P,Q=true;
+
+function fromFEN(fen){
+  const [pl,sd,ca,ep,hm]=fen.split(' ');
+  P={b:new Int8Array(128),side:sd==='w'?1:-1,castle:0,ep:-1,hm:+hm||0,k:[4,116]};
+  let r=7,fl=0;
+  for(const c of pl){
+    if(c==='/'){r--;fl=0}
+    else if(c>='1'&&c<='8')fl+=+c;
+    else{const i='pnbrqk'.indexOf(c.toLowerCase())+1,s=r*16+fl,blk=c!==c.toUpperCase();P.b[s]=blk?-i:i;if(i===6)P.k[blk?1:0]=s;fl++}
+  }
+  for(const c of ca)P.castle|={K:1,Q:2,k:4,q:8}[c]||0;
+  if(ep&&ep!=='-')P.ep=(+ep[1]-1)*16+ep.charCodeAt(0)-97;
+}
+const START='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+function attacked(sq,by){
+  const b=P.b;let s,i,d;
+  s=sq-16*by-1;if(!(s&0x88)&&b[s]===by)return true;
+  s=sq-16*by+1;if(!(s&0x88)&&b[s]===by)return true;
+  for(i=0;i<8;i++){s=sq+D_N[i];if(!(s&0x88)&&b[s]===2*by)return true}
+  for(i=0;i<8;i++){s=sq+D_K[i];if(!(s&0x88)&&b[s]===6*by)return true}
+  for(i=0;i<4;i++){d=D_B[i];for(s=sq+d;!(s&0x88);s+=d){const p=b[s];if(p){if(p===3*by||p===5*by)return true;break}}}
+  for(i=0;i<4;i++){d=D_R[i];for(s=sq+d;!(s&0x88);s+=d){const p=b[s];if(p){if(p===4*by||p===5*by)return true;break}}}
+  return false;
+}
+const inCheck=()=>attacked(P.k[P.side===1?0:1],-P.side);
+
+// move = from | to<<7 | promo<<14 | flags<<17 ; flags: 1 ep, 2 O-O, 4 O-O-O, 8 double push
+function gen(caps){
+  const b=P.b,side=P.side,ml=[];
+  for(let s=0;s<128;s++){
+    if(s&0x88){s+=7;continue}
+    const p=b[s]*side;if(p<=0)continue;
+    let t,i;
+    if(p===1){
+      const fw=16*side,rel=side===1?s>>4:7-(s>>4);
+      t=s+fw;
+      if(b[t]===0){
+        if(rel===6){for(let pr=5;pr>1;pr--)ml.push(s|t<<7|pr<<14)}
+        else if(!caps){ml.push(s|t<<7);if(rel===1&&b[t+fw]===0)ml.push(s|(t+fw)<<7|8<<17)}
+      }
+      for(let k=-1;k<=1;k+=2){
+        t=s+fw+k;if(t&0x88)continue;
+        if(b[t]*side<0){if(rel===6){for(let pr=5;pr>1;pr--)ml.push(s|t<<7|pr<<14)}else ml.push(s|t<<7)}
+        else if(t===P.ep&&b[t]===0)ml.push(s|t<<7|1<<17);
+      }
+    }else if(p===2||p===6){
+      const D=p===2?D_N:D_K;
+      for(i=0;i<8;i++){t=s+D[i];if(t&0x88)continue;const v=b[t];if(v===0){if(!caps)ml.push(s|t<<7)}else if(v*side<0)ml.push(s|t<<7)}
+      if(p===6&&!caps){
+        const o=side===1?0:112,rt=side===1?P.castle&3:P.castle>>2,e=-side;
+        if(s===o+4&&rt){
+          if(rt&1&&!b[o+5]&&!b[o+6]&&!attacked(o+4,e)&&!attacked(o+5,e)&&!attacked(o+6,e))ml.push(s|(o+6)<<7|2<<17);
+          if(rt&2&&!b[o+3]&&!b[o+2]&&!b[o+1]&&!attacked(o+4,e)&&!attacked(o+3,e)&&!attacked(o+2,e))ml.push(s|(o+2)<<7|4<<17);
+        }
+      }
+    }else{
+      const D=p===3?D_B:p===4?D_R:D_K;
+      for(i=0;i<D.length;i++){const d=D[i];for(t=s+d;!(t&0x88);t+=d){const v=b[t];if(v===0){if(!caps)ml.push(s|t<<7)}else{if(v*side<0)ml.push(s|t<<7);break}}}
+    }
+  }
+  return ml;
+}
+function make(m){
+  const f=m&127,t=(m>>7)&127,pr=(m>>14)&7,fl=(m>>17)&15,b=P.b,s=P.side,pc=b[f];
+  const u={m,pc,cap:b[t],castle:P.castle,ep:P.ep,hm:P.hm,k0:P.k[0],k1:P.k[1]};
+  b[t]=pr?pr*s:pc;b[f]=0;
+  if(fl&1){u.cap=b[t-16*s];b[t-16*s]=0}
+  else if(fl&2){b[t-1]=b[t+1];b[t+1]=0}
+  else if(fl&4){b[t+1]=b[t-2];b[t-2]=0}
+  if(pc*s===6)P.k[s===1?0:1]=t;
+  P.castle&=CR[f]&CR[t];
+  P.ep=fl&8?f+16*s:-1;
+  P.hm=pc*s===1||u.cap?0:P.hm+1;
+  P.side=-s;
+  return u;
+}
+function unmake(u){
+  const m=u.m,f=m&127,t=(m>>7)&127,fl=(m>>17)&15,b=P.b,s=-P.side;
+  P.side=s;b[f]=u.pc;b[t]=0;
+  if(fl&1)b[t-16*s]=u.cap;
+  else{b[t]=u.cap;if(fl&2){b[t+1]=b[t-1];b[t-1]=0}else if(fl&4){b[t-2]=b[t+1];b[t+1]=0}}
+  P.castle=u.castle;P.ep=u.ep;P.hm=u.hm;P.k[0]=u.k0;P.k[1]=u.k1;
+}
+function legal(){
+  const r=[],us=P.side;
+  for(const m of gen(false)){const u=make(m);if(!attacked(P.k[us===1?0:1],P.side))r.push(m);unmake(u)}
+  return r;
+}
+
+// shortcut: no passed-pawn/king-safety terms, bots are weak on purpose; add if you want stronger play
+function evaluate(){
+  const b=P.b;let sc=0,np=0;
+  for(let s=0;s<128;s++){
+    if(s&0x88){s+=7;continue}
+    const p=b[s];if(!p)continue;
+    const a=p<0?-p:p;if(a===6)continue;
+    const w=p>0,f=s&7,r=s>>4,rel=w?r:7-r,cd=Math.min(f,7-f)+Math.min(r,7-r);
+    let v=VAL[a];
+    if(a===1)v+=(rel-1)*5+((f===3||f===4)&&rel>=2?8:0);
+    else{np+=VAL[a];v+=a===2?cd*5:a===3?cd*3:a===4?(rel===6?15:0):cd}
+    sc+=w?v:-v;
+  }
+  const eg=np<2600;
+  for(let c=0;c<2;c++){
+    const s=P.k[c],f=s&7,r=s>>4,rel=c===0?r:7-r,cd=Math.min(f,7-f)+Math.min(r,7-r);
+    const v=eg?cd*8:-cd*4-rel*12;
+    sc+=c===0?v:-v;
+  }
+  return sc*P.side+10;
+}
+// sort key = score*2^21 + move so one numeric sort orders by MVV-LVA and keeps the move recoverable
+function order(ml){
+  const b=P.b;
+  const k=ml.map(m=>{const v=b[(m>>7)&127],a=b[m&127];let sc=0;
+    if(v)sc=10*Math.abs(v)-Math.abs(a)+10;else if((m>>17)&1)sc=11;
+    if((m>>14)&7)sc+=30;
+    return sc*2097152+m});
+  k.sort((x,y)=>y-x);
+  return k.map(x=>x%2097152);
+}
+function qs(a,bt){
+  const st=evaluate();
+  if(st>=bt)return bt;
+  if(st>a)a=st;
+  const us=P.side;
+  for(const m of order(gen(true))){
+    const u=make(m);
+    if(attacked(P.k[us===1?0:1],P.side)){unmake(u);continue}
+    const sc=-qs(-bt,-a);unmake(u);
+    if(sc>=bt)return bt;
+    if(sc>a)a=sc;
+  }
+  return a;
+}
+function search(d,a,bt,ply){
+  const chk=inCheck();
+  if(d<=0&&!chk)return Q?qs(a,bt):evaluate();
+  if(P.hm>=100)return 0;
+  const us=P.side;let n=0;
+  for(const m of order(gen(false))){
+    const u=make(m);
+    if(attacked(P.k[us===1?0:1],P.side)){unmake(u);continue}
+    n++;
+    const sc=-search(d-1,-bt,-a,ply+1);unmake(u);
+    if(sc>=bt)return bt;
+    if(sc>a)a=sc;
+  }
+  if(!n)return chk?-MATE+ply:0;
+  return a;
+}
+// lvl: d = search depth, q = quiescence, noise = random eval error (cp), rnd = chance of a plain random move
+function bestMove(lvl,ms){
+  ms=ms||legal();
+  if(Math.random()<lvl.rnd)return ms[Math.random()*ms.length|0];
+  Q=!!lvl.q;
+  let best=ms[0],bs=-1e9;
+  for(const m of ms){
+    const u=make(m);
+    let sc=-search(lvl.d-1,-MATE-1,MATE+1,1);
+    unmake(u);
+    if(Math.abs(sc)<MATE-100)sc+=(Math.random()+Math.random()+Math.random()-1.5)*2*lvl.noise;
+    if(sc>bs){bs=sc;best=m}
+  }
+  return best;
+}
+const LEVELS={300:{d:1,q:0,noise:260,rnd:.3},600:{d:1,q:1,noise:120,rnd:.1},900:{d:2,q:1,noise:70,rnd:.04},1200:{d:3,q:1,noise:30,rnd:0}};
+
+function snap(last){return{b:P.b.slice(),side:P.side,castle:P.castle,ep:P.ep,hm:P.hm,k:P.k.slice(),last}}
+function restore(s){P={b:s.b.slice(),side:s.side,castle:s.castle,ep:s.ep,hm:s.hm,k:s.k.slice()}}
+//ENGINE-END
+
+//UI-START
+const $=id=>document.getElementById(id);
+const G={user:1,lvl:600,hist:[],sel:-1,targets:new Set(),over:null,busy:false,token:0};
+let drag=null;
+
+// Simple vector pieces (own drawing, no fonts or images needed)
+const SH={
+1:'<circle cx="22.5" cy="13" r="5.5"/><rect x="16" y="19" width="13" height="4" rx="2"/><path d="M18 22h9l3 12H15z"/><rect x="12" y="33" width="21" height="6" rx="2.5"/>',
+2:'<path d="M13 39c0-9 2-15 8-19l-4-2-2 2-4 1c-1-2 5-11 8-13l2 3c7-2 14 4 13 14-1 6-1 10-1 14z"/>',
+3:'<circle cx="22.5" cy="8" r="3.2"/><ellipse cx="22.5" cy="21" rx="7.5" ry="11"/><rect x="15" y="31" width="15" height="4" rx="2"/><rect x="12" y="34" width="21" height="5" rx="2.5"/>',
+4:'<rect x="11" y="33" width="23" height="6" rx="2"/><path d="M14 34l2-15h13l2 15z"/><rect x="12" y="9" width="5" height="11"/><rect x="20" y="9" width="5" height="11"/><rect x="28" y="9" width="5" height="11"/><rect x="12" y="15" width="21" height="5"/>',
+5:'<rect x="11" y="33" width="23" height="6" rx="2"/><path d="M12 34 9 15l6 11 1-17 6.5 15L29 9l1 17 6-11-3 19z"/><circle cx="9" cy="14" r="2.5"/><circle cx="16" cy="8.5" r="2.5"/><circle cx="22.5" cy="7" r="2.5"/><circle cx="29" cy="8.5" r="2.5"/><circle cx="36" cy="14" r="2.5"/>',
+6:'<rect x="11" y="33" width="23" height="6" rx="2"/><path d="M13 34l-2-12 5-5h13l5 5-2 12z"/><rect x="20.5" y="3" width="4" height="15"/><rect x="16" y="7" width="13" height="4"/>'};
+const DT={2:'<circle cx="24" cy="16" r="1.6"/>',3:'<path d="M19.5 15.5l6 6" stroke-width="1.8"/>'};
+const svgCache={};
+function svg(p){
+  if(svgCache[p])return svgCache[p];
+  const a=Math.abs(p),w=p>0,F=w?'#fafafa':'#3a3a3a',S=w?'#222':'#000',O=w?'#222':'#ddd';
+  return svgCache[p]=`<svg class="pc" viewBox="0 0 45 45"><g fill="${F}" stroke="${S}" stroke-width="3.2" stroke-linejoin="round">${SH[a]}</g><g fill="${F}">${SH[a]}</g><g fill="${O}" stroke="${O}">${DT[a]||''}</g></svg>`;
+}
+
+const sqIdx=(i,j)=>G.user===1?(7-i)*16+j:i*16+7-j;
+function sqAt(e){
+  const r=$('board').getBoundingClientRect(),j=Math.floor((e.clientX-r.left)/r.width*8),i=Math.floor((e.clientY-r.top)/r.height*8);
+  return j<0||j>7||i<0||i>7?-1:sqIdx(i,j);
+}
+function render(){
+  const b=P.b,last=G.hist[G.hist.length-1].last||[-1,-1];
+  const ms=G.sel>=0?legal().filter(m=>(m&127)===G.sel):[];
+  G.targets=new Set(ms.map(m=>(m>>7)&127));
+  const ck=inCheck()?P.k[P.side===1?0:1]:-1;
+  let h='';
+  for(let i=0;i<8;i++)for(let j=0;j<8;j++){
+    const s=sqIdx(i,j);
+    let c='sq '+(((s>>4)+(s&7))%2?'l':'d');
+    if(s===last[0]||s===last[1])c+=' last';
+    if(s===G.sel)c+=' sel';
+    if(s===ck)c+=' chk';
+    if(G.targets.has(s))c+=b[s]?' dot cap':' dot';
+    h+=`<div class="${c}">${b[s]?svg(b[s]):''}</div>`;
+  }
+  $('board').innerHTML=h;
+  let t;
+  if(G.over)t=G.over;
+  else if(G.busy)t='Bot is thinking…';
+  else t=(P.side===G.user?'Your turn':'')+(inCheck()?' — check!':'');
+  $('st').textContent=t;
+  const userMoved=G.hist.length-1>=(G.user===1?1:2);
+  $('tb').disabled=!userMoved;
+  $('rs').textContent=G.over?'Switch colors':'Resign';
+  document.querySelectorAll('#lv button').forEach(x=>x.classList.toggle('on',+x.dataset.l===G.lvl));
+}
+const pos=s=>G.user===1?[s&7,7-(s>>4)]:[7-(s&7),s>>4]; // [col,row] on screen, inverse of sqIdx
+const sqEl=s=>{const [j,i]=pos(s);return $('board').children[i*8+j]};
+const pieceEl=s=>sqEl(s).querySelector('svg');
+// call right after render(): render() rebuilds the DOM, which would cancel these
+function fx(f,t,cap,cs,still){
+  const el=pieceEl(t);
+  if(!still){ // dragged pieces are already on the target square
+    const [a,b]=pos(f),[c,d]=pos(t);
+    el.style.zIndex=3;
+    el.animate([{transform:`translate(${(a-c)*100}%,${(b-d)*100}%)`},{transform:'none'}],{duration:150,easing:'ease-out'});
+  }
+  if(cap){ // captured piece pops and fades out on its square (the en-passant square for e.p.)
+    const g=document.createElement('div');g.className='gh';g.innerHTML=svg(cap);sqEl(cs).appendChild(g);
+    g.animate([{opacity:1,transform:'scale(1)'},{opacity:0,transform:'scale(1.5)'}],{duration:250,easing:'ease-out'}).onfinish=()=>g.remove();
+  }
+  const k=document.querySelector('.chk');if(k)k.classList.add('new');
+}
+
+function endCheck(){
+  const ms=legal();
+  let r=null;
+  if(!ms.length)r=inCheck()?(P.side===G.user?'Checkmate — you lost':'Checkmate — you win!'):'Stalemate — draw';
+  else if(P.hm>=100)r='Draw — 50-move rule';
+  else{
+    const ps=[];for(let s=0;s<128;s++){if(s&0x88){s+=7;continue}const a=Math.abs(P.b[s]);if(a&&a!==6)ps.push(a)}
+    if(!ps.length||(ps.length===1&&(ps[0]===2||ps[0]===3)))r='Draw — insufficient material';
+    else{const key=x=>x.b.join()+x.side+x.castle+x.ep,k=key(P);if(G.hist.filter(x=>key(x)===k).length>=3)r='Draw — threefold repetition'}
+  }
+  G.over=r;
+  if(r)showOver();
+}
+function showOver(){
+  $('card').innerHTML=`<h2>${G.over}</h2><button id="o1">Play as ${G.user===1?'Black':'White'}</button><button id="o2">Rematch</button><button id="o3">Close</button>`;
+  $('o1').onclick=()=>newGame(-G.user);$('o2').onclick=()=>newGame(G.user);$('o3').onclick=hideOv;
+  $('ov').style.display='flex';
+}
+const hideOv=()=>{$('ov').style.display='none'};
+
+function doMove(m,still){
+  const f=m&127,t=(m>>7)&127,cs=(m>>17)&1?t-16*P.side:t,u=make(m);
+  G.hist.push(snap([f,t]));
+  endCheck();render();
+  if(!G.over&&P.side!==G.user)botTurn();
+  fx(f,t,u.cap,cs,still); // after botTurn(), whose render() would wipe it
+}
+function botTurn(){
+  G.busy=true;render();
+  const tk=++G.token;
+  setTimeout(()=>{ // timeout lets the "thinking" text paint before the search blocks the thread
+    if(tk!==G.token)return;
+    const m=bestMove(LEVELS[G.lvl]);
+    G.busy=false;doMove(m);
+  },300); // long enough for the user's move animation to finish before the next render
+}
+function tryMove(f,t,still){
+  const c=legal().filter(m=>(m&127)===f&&((m>>7)&127)===t);
+  if(!c.length)return;
+  G.sel=-1;
+  if(c.length===1)return doMove(c[0],still);
+  $('card').innerHTML='<h2>Promote to</h2><div id="promo"></div>';
+  for(const m of c.slice().sort((a,b)=>((b>>14)&7)-((a>>14)&7))){
+    const bt=document.createElement('button');bt.innerHTML=svg(((m>>14)&7)*G.user);
+    bt.onclick=()=>{hideOv();doMove(m,still)};$('promo').appendChild(bt);
+  }
+  $('ov').style.display='flex';render();
+}
+function newGame(user){
+  G.user=user;G.token++;G.busy=false;G.over=null;G.sel=-1;
+  fromFEN(START);G.hist=[snap(null)];hideOv();render();
+  if(user===-1)botTurn();
+}
+function takeback(){
+  if($('tb').disabled)return;
+  G.token++;G.busy=false;G.over=null;G.sel=-1;
+  do G.hist.pop();while(G.hist.length>1&&G.hist[G.hist.length-1].side!==G.user);
+  restore(G.hist[G.hist.length-1]);hideOv();render();
+}
+
+const bd=$('board');
+bd.addEventListener('pointerdown',e=>{
+  if(G.over||G.busy||P.side!==G.user)return;
+  const s=sqAt(e);if(s<0)return;
+  if(G.sel>=0&&G.targets.has(s))return tryMove(G.sel,s);
+  if(P.b[s]*G.user>0){
+    const again=s===G.sel;G.sel=s;render();
+    const el=pieceEl(s);bd.setPointerCapture(e.pointerId);
+    drag={s,el,x:e.clientX,y:e.clientY,moved:false,again};
+  }else{G.sel=-1;render()}
+});
+bd.addEventListener('pointermove',e=>{
+  if(!drag)return;
+  const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+  if(Math.hypot(dx,dy)>6)drag.moved=true;
+  if(drag.moved){drag.el.style.zIndex=9;drag.el.style.transform=`translate(${dx}px,${dy}px) scale(1.2)`}
+});
+const endDrag=e=>{
+  if(!drag)return;
+  const d=drag;drag=null;
+  const t=e.type==='pointerup'?sqAt(e):-1;
+  if(d.moved&&t>=0&&G.targets.has(t))return tryMove(d.s,t,true); // illegal drops fall through and snap back
+  d.el.style.transform='';d.el.style.zIndex='';
+  if(!d.moved&&d.again){G.sel=-1;render()}
+};
+bd.addEventListener('pointerup',endDrag);
+bd.addEventListener('pointercancel',endDrag);
+
+$('lv').innerHTML=Object.keys(LEVELS).map(l=>`<button data-l="${l}">${l}</button>`).join('');
+$('lv').onclick=e=>{if(e.target.dataset.l){G.lvl=+e.target.dataset.l;render()}};
+$('tb').onclick=takeback;
+$('ng').onclick=()=>newGame(G.user);
+$('rs').onclick=()=>{if(G.over)newGame(-G.user);else{G.over='You resigned';G.token++;G.busy=false;showOver();render()}};
+newGame(1);
+//UI-END
+</script>
+</body>
+</html>
